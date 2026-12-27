@@ -1,0 +1,6 @@
+#!/bin/sh
+# 升级后：var 下数据跨版本保留，无需迁移
+set -u
+VARDIR="${TRIM_PKGVAR:-}"
+mkdir -p "${VARDIR}" 2>/dev/null || true
+exit 0

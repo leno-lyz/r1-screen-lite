@@ -1,0 +1,14 @@
+#!/bin/sh
+# 安装后回调：检查 Pillow 是否可用（vendor 已内置 wheel，失败则尝试系统包）
+set -u
+APPDIR="${TRIM_APPDEST:-}"
+VARDIR="${TRIM_PKGVAR:-}"
+mkdir -p "${VARDIR}" 2>/dev/null || true
+LOG="${VARDIR}/install.log"
+if [ -n "${APPDIR}" ]; then
+    if ! PYTHONPATH="${APPDIR}/vendor" /usr/bin/python3 -c "import PIL" >> "${LOG}" 2>&1; then
+        PYTHONPATH="${APPDIR}/vendor" /usr/bin/python3 -m pip install --no-index \
+            --find-links "${APPDIR}/vendor/x86_64" Pillow >> "${LOG}" 2>&1 || true
+    fi
+fi
+exit 0

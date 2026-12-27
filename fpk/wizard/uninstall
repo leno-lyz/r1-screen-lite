@@ -1,0 +1,17 @@
+[
+    {
+        "stepTitle": "卸载选项",
+        "items": [
+            {
+                "type": "select",
+                "field": "wizard_data_action",
+                "label": "运行数据如何处理",
+                "initValue": "keep",
+                "options": [
+                    { "label": "保留数据（推荐，方便重装）", "value": "keep" },
+                    { "label": "删除数据", "value": "delete" }
+                ]
+            }
+        ]
+    }
+]

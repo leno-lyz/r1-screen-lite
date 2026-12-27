@@ -1,0 +1,7 @@
+{
+    "defaults": {
+        "run-as": "root"
+    },
+    "username": "r1screen",
+    "groupname": "r1screen"
+}

@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.log
+*.fpk
+dist/
+out/
+.venv/
+.DS_Store
+Thumbs.db
+
+fpk/app/r1screen.py
+fpk/app/vendor/
+fpk/*.fpk
+fpk/dist/
+*.key
+*.crt
+*.csr
