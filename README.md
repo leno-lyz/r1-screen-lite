@@ -123,25 +123,7 @@ ACPI 暴露的 5 个 `Fan` 冷却设备是空壳（写 `cur_state=1` 温度不�
 - **CPU 温度长期 80 ℃+**：先查有没有卡死的进程（`ps -eo pid,pcpu,etime,comm --sort=-pcpu | head`），
   本项目实测就是被两个 `preflight.sh` 占满核心拖上去的，杀掉后从 83 ℃ 降到 45 ℃
 
-## 打包成飞牛 fpk
 
-`fpk/` 目录是完整的 fnOS 应用骨架（manifest / cmd 生命周期脚本 / privilege / wizard / ui 图标）。
-打包需要通过飞牛开发者证书签名：
-
-```bash
-# 1. 在 https://developer.fnnas.com/console 完成认证，上传 CSR，下载 developer.crt
-openssl req -new -newkey rsa:2048 -nodes -keyout developer.key -out developer.csr \
-  -subj "/CN=fnOS Development/O=fnOS/OU=P1"
-
-# 2. 导入证书并打包
-fnpack cert import -key ./developer.key -crt ./developer.crt
-fnpack cert status
-cd fpk && fnpack build
-```
-
-> 注意：本应用需要写 `/dev/fb0` 与 `/sys/class/backlight`，因此 `config/privilege` 声明 `run-as: root`。
-> fnOS 对「root 权限 + 上架商店」有额外审核要求，未通过审核时可用 SSH 安装脚本，
-> 或走社区第三方商店（如 FN软仓）分发。
 
 ## 许可
 
