@@ -21,8 +21,17 @@
 
 ## 快速开始（SSH，一条命令）
 
+在 NAS 上开 SSH（飞牛：设置 → SSH），用 `admin` 登录后直接执行：
+
 ```bash
-# 把整个目录拷到 NAS 上，例如 /vol2/1000/r1-screen-lite
+curl -L -o r1.tar.gz https://github.com/leno-lyz/r1-screen-lite/releases/download/v1.2.0/r1screen-lite-1.2.0-x86.tar.gz
+mkdir -p ~/r1-screen-lite && tar -xzf r1.tar.gz -C ~/r1-screen-lite
+cd ~/r1-screen-lite && sudo sh install.sh
+```
+
+不想联网下载的话，也可以把本仓库整个目录拷到 NAS（如 `/vol2/1000/r1-screen-lite`），再：
+
+```bash
 cd /vol2/1000/r1-screen-lite
 sudo sh install.sh
 ```
