@@ -51,7 +51,7 @@ except ImportError:  # pragma: no cover
         "  或让服务带 PYTHONPATH 指向本目录 vendor/x86_64（安装脚本已处理）\n")
     raise
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 # ----------------------------------------------------------------------------
 # 常量
@@ -1514,14 +1514,143 @@ class Screen(object):
 
 
 # ----------------------------------------------------------------------------
-# 触摸（可选）：点击切换页面
+# 触摸：CST0836 触摸屏走 MT-B 协议（ABS_MT_*），没有 BTN_TOUCH
+#   - 支持点击（tap）+ 左右滑动（swipe）
+#   - 独立线程 + 50ms select，抬起即回调，主循环被立即唤醒重绘
 # ----------------------------------------------------------------------------
-def watch_touch(callback, stop_event):
-    """监听 /dev/input/event*，检测短按 -> callback()。失败静默退出。"""
-    devices = sorted(glob.glob("/dev/input/event*"))
+EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
+ABS_X, ABS_Y = 0x00, 0x01
+ABS_MT_SLOT = 0x2F
+ABS_MT_POSITION_X, ABS_MT_POSITION_Y = 0x35, 0x36
+ABS_MT_TRACKING_ID = 0x39
+BTN_TOUCH = 0x14A
+
+SWIPE_MIN_PX = 42          # 横向位移超过 42px（约屏宽 11%）判定为滑动
+SWIPE_RATIO = 1.15         # 横向位移需明显大于纵向
+
+
+def _abs_codes(event_path):
+    """读取 /sys 里该 input 设备的 ABS 能力位图。"""
+    node = os.path.basename(event_path)
+    caps = "/sys/class/input/%s/device/capabilities/abs" % node
+    try:
+        with open(caps, "r") as f:
+            words = f.read().split()
+    except OSError:
+        return set()
+    codes = set()
+    for wi, word in enumerate(reversed(words)):      # 内核按高位到低位打印
+        try:
+            value = int(word, 16)
+        except ValueError:
+            continue
+        for bit in range(64):
+            if (value >> bit) & 1:
+                codes.add(wi * 64 + bit)
+    return codes
+
+
+def find_touch_devices():
+    """找出支持 ABS_MT_POSITION_X 的输入设备。"""
+    found = []
+    for path in sorted(glob.glob("/dev/input/event*")):
+        codes = _abs_codes(path)
+        if ABS_MT_POSITION_X in codes:
+            found.append(path)
+    return found
+
+
+class TouchParser(object):
+    """把原始 event 字节流解析成 tap / swipe 手势。
+
+    兼容两种上报顺序（TRACKING_ID 先于坐标，或坐标先于 TRACKING_ID），
+    也兼容某些只发 BTN_TOUCH 的老式设备。
+    """
+
+    FRESH = 0.4   # 秒：坐标与按下事件之间的最大容忍间隔
+
+    def __init__(self, width=W, height=H):
+        self.w = width
+        self.h = height
+        self.slots = {}          # slot -> dict(x0,y0,x,y,t0,down)
+        self.cur = 0
+        self.btn = None
+
+    def _slot(self, create=True):
+        s = self.slots.get(self.cur)
+        if s is None and create:
+            s = {"x0": None, "y0": None, "x": None, "y": None,
+                 "t0": time.time(), "down": False}
+            self.slots[self.cur] = s
+        return s
+
+    def _emit(self, s, out):
+        x, y = s["x"], s["y"]
+        if x is None or y is None:
+            return
+        x0 = s["x0"] if s["x0"] is not None else x
+        y0 = s["y0"] if s["y0"] is not None else y
+        dx, dy = x - x0, y - y0
+        if abs(dx) >= SWIPE_MIN_PX and abs(dx) >= abs(dy) * SWIPE_RATIO:
+            out.append(("swipe", "right" if dx > 0 else "left", dx, dy))
+        elif abs(dy) >= SWIPE_MIN_PX and abs(dy) >= abs(dx) * SWIPE_RATIO:
+            out.append(("swipe", "down" if dy > 0 else "up", dx, dy))
+        else:
+            out.append(("tap", int(x), int(y)))
+
+    def _down(self):
+        s = self._slot()
+        fresh = s["x"] is not None and (time.time() - s["t0"]) <= self.FRESH
+        if not fresh:
+            s["x0"] = s["y0"] = s["x"] = s["y"] = None
+        s["t0"] = time.time()
+        s["down"] = True
+        return s
+
+    def _up(self, out):
+        s = self.slots.pop(self.cur, None)
+        if s and (s["down"] or s["x"] is not None):
+            self._emit(s, out)
+
+    def feed(self, data):
+        out = []
+        for off in range(0, len(data) - 23, 24):
+            _s, _us, etype, code, value = struct.unpack_from("<qqHHi", data, off)
+            if etype == EV_ABS:
+                if code == ABS_MT_SLOT:
+                    self.cur = int(value)
+                elif code in (ABS_MT_POSITION_X, ABS_X):
+                    s = self._slot()
+                    if s["down"] and s["x0"] is None:
+                        s["x0"] = value
+                    s["x"] = value
+                elif code in (ABS_MT_POSITION_Y, ABS_Y):
+                    s = self._slot()
+                    if s["down"] and s["y0"] is None:
+                        s["y0"] = value
+                    s["y"] = value
+                elif code == ABS_MT_TRACKING_ID:
+                    if value >= 0:
+                        self._down()
+                    else:
+                        self._up(out)
+            elif etype == EV_KEY and code == BTN_TOUCH:
+                if value == 1:
+                    self.btn = self._down()
+                elif value == 0 and self.btn is not None:
+                    self.btn = None
+                    self._up(out)
+        return out
+
+
+def watch_touch(on_tap, on_swipe, stop_event):
+    """监听触摸设备，回调 on_tap(x, y) / on_swipe(direction, dx, dy)。"""
+    devices = find_touch_devices()
     if not devices:
+        log("未找到触摸设备（前屏触摸不可用，可用 Web 控制台翻页）")
         return
     fds = {}
+    parsers = {}
     try:
         for path in devices:
             try:
@@ -1529,28 +1658,29 @@ def watch_touch(callback, stop_event):
             except OSError:
                 continue
             fds[fd] = path
+            parsers[fd] = TouchParser()
         if not fds:
             return
+        log("触摸已启用：%s" % ", ".join(fds.values()))
+
         import select
-        pressed = set()
         while not stop_event.is_set():
-            ready = select.select(list(fds), [], [], 0.5)[0]
+            ready = select.select(list(fds), [], [], 0.05)[0]
             for fd in ready:
                 try:
-                    data = os.read(fd, 24 * 64)
+                    data = os.read(fd, 24 * 256)
                 except OSError:
                     continue
-                for off in range(0, len(data) - 23, 24):
-                    _, _, ev_type, ev_code, ev_value = struct.unpack_from("llHHi", data, off)
-                    if ev_type == 1 and ev_code == 0x14A:      # EV_KEY / BTN_TOUCH
-                        if ev_value == 1:
-                            pressed.add(fd)
-                        elif fd in pressed:
-                            pressed.discard(fd)
-                            try:
-                                callback()
-                            except Exception:
-                                pass
+                if not data:
+                    continue
+                for gesture in parsers[fd].feed(data):
+                    try:
+                        if gesture[0] == "tap":
+                            on_tap(gesture[1], gesture[2])
+                        else:
+                            on_swipe(gesture[1], gesture[2], gesture[3])
+                    except Exception:
+                        pass
     except Exception as exc:
         log("触摸监听不可用（忽略）：%s" % exc)
     finally:
@@ -1887,6 +2017,7 @@ class App(object):
         self.page = 0
         self.pages = 4
         self.stop = threading.Event()
+        self._dirty = threading.Event()      # 需要立即重绘（触摸/配置变化）
         self._need_render = True
         self._last_page_switch = time.time()
         self._last = {"cpu_temp": None, "cpu_pct": 0.0, "mem_pct": None,
@@ -1944,7 +2075,30 @@ class App(object):
         self.page = (self.page + 1) % self.pages
         self._last_page_switch = time.time()
         self._need_render = True
+        self._dirty.set()
         log("切换到第 %d 页" % (self.page + 1))
+
+    def prev_page(self):
+        self.page = (self.page - 1) % self.pages
+        self._last_page_switch = time.time()
+        self._need_render = True
+        self._dirty.set()
+        log("切换到第 %d 页" % (self.page + 1))
+
+    # -- 触摸回调 ----------------------------------------------------------
+    def on_tap(self, x, y):
+        """点击：左 1/3 上一页，其余下一页（点哪里都立刻响应）。"""
+        if x < W / 3.0:
+            self.prev_page()
+        else:
+            self.next_page()
+
+    def on_swipe(self, direction, dx=0, dy=0):
+        """滑动：左滑下一页，右滑上一页。"""
+        if direction == "left":
+            self.next_page()
+        elif direction == "right":
+            self.prev_page()
 
     def goto_page(self, page):
         """手动指定页面（Web 控制台按钮用）。"""
@@ -1955,6 +2109,7 @@ class App(object):
         self.page = page % self.pages
         self._last_page_switch = time.time()
         self._need_render = True
+        self._dirty.set()
         log("手动切换到第 %d 页" % (self.page + 1))
         return self.page
 
@@ -1969,33 +2124,42 @@ class App(object):
         if not self.args.no_web:
             WebServer(self).start()
 
-        threading.Thread(target=watch_touch, args=(self.next_page, self.stop),
+        threading.Thread(target=watch_touch, args=(self.on_tap, self.on_swipe, self.stop),
                          name="touch", daemon=True).start()
         threading.Thread(target=self.weather.run_forever, args=(self.stop,),
                          name="weather", daemon=True).start()
 
         interval = max(1, int(self.cfg.get("interval", 2)))
+        next_data = 0.0
         while not self.stop.is_set():
-            t0 = time.time()
             try:
-                data = self.metrics.refresh()
-                with self._render_lock:
-                    self._last = data
-                page_sec = int(self.cfg.get("page_seconds", 10) or 0)
-                if page_sec > 0 and time.time() - self._last_page_switch >= page_sec:
-                    self.next_page()
-                if self.screen.ok:
-                    self.screen.show(self.frame())
-                self._need_render = False
-                # 亮度跟随夜间时段
-                if self.screen.bl_brightness:
-                    target = effective_brightness(self.cfg)
-                    if target != getattr(self, "_last_bl", None):
-                        self.screen.set_percent(target)
-                        self._last_bl = target
+                now = time.time()
+                due_data = now >= next_data
+                if due_data or self._dirty.is_set():
+                    self._dirty.clear()
+                    if due_data:
+                        data = self.metrics.refresh()
+                        with self._render_lock:
+                            self._last = data
+                        next_data = time.time() + interval
+                        page_sec = int(self.cfg.get("page_seconds", 10) or 0)
+                        if page_sec > 0 and time.time() - self._last_page_switch >= page_sec:
+                            self.next_page()
+                            self._dirty.clear()
+                    if self.screen.ok:
+                        self.screen.show(self.frame())
+                    self._need_render = False
+                    # 亮度跟随夜间时段
+                    if self.screen.bl_brightness:
+                        target = effective_brightness(self.cfg)
+                        if target != getattr(self, "_last_bl", None):
+                            self.screen.set_percent(target)
+                            self._last_bl = target
             except Exception:
                 log("主循环异常:\n" + traceback.format_exc())
-            self.stop.wait(max(0.2, interval - (time.time() - t0)))
+                self.stop.wait(1.0)
+            # 触摸/配置变化立即唤醒；否则最多 0.25 秒后再看是否到刷新点
+            self._dirty.wait(min(0.25, max(0.02, next_data - time.time())))
 
         log("退出：恢复背光并关闭屏幕输出")
         try:
@@ -2043,6 +2207,7 @@ def do_probe(args):
             print("  %-14s: %s" % (k, read_text(base + "/" + k, 64)))
     bl = glob.glob(BACKLIGHT_DIR + "/*/brightness")
     print("背光        :", bl[0] if bl else "未找到")
+    print("触摸设备    :", find_touch_devices() or "未找到")
     print("CPU 温度    :", cpu_temperature())
     print("风扇        :", fan_speeds())
     print("硬盘温度    :", disk_temps() + sata_temps())
@@ -2051,12 +2216,45 @@ def do_probe(args):
     print("中文字体    :", Fonts().cjk or "无（界面用英文）")
 
 
+def do_touch_probe(args):
+    """实时打印触摸手势，用于确认触摸屏是否正常（10 秒后退出）。"""
+    devs = find_touch_devices()
+    print("触摸设备    :", devs or "未找到")
+    if not devs:
+        return 1
+    import select
+    fds = {}
+    parser = TouchParser()
+    for path in devs:
+        try:
+            fds[os.open(path, os.O_RDONLY | os.O_NONBLOCK)] = path
+        except OSError:
+            pass
+    print("请用手指在前屏上点一下 / 左右滑动，监听 15 秒…")
+    t_end = time.time() + 15
+    try:
+        while time.time() < t_end:
+            ready = select.select(list(fds), [], [], 0.1)[0]
+            for fd in ready:
+                try:
+                    data = os.read(fd, 24 * 256)
+                except OSError:
+                    continue
+                for g in parser.feed(data):
+                    print("  ", time.strftime("%H:%M:%S"), g)
+    finally:
+        for fd in fds:
+            os.close(fd)
+    return 0
+
+
 def main():
     global _VERBOSE
     p = argparse.ArgumentParser(description="R1 Screen Lite —— R1 前屏监控（免激活）")
     p.add_argument("--config", help="配置文件路径（默认 %s）" % CONF_PATH)
     p.add_argument("--preview", help="渲染三页 PNG 到指定目录后退出")
     p.add_argument("--probe", action="store_true", help="打印硬件探测结果后退出")
+    p.add_argument("--touch-probe", action="store_true", help="实时打印触摸手势后退出（调试）")
     p.add_argument("--simulate", action="store_true", help="使用模拟数据（调试用）")
     p.add_argument("--no-web", action="store_true", help="不启动 Web 控制台")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -2069,6 +2267,8 @@ def main():
     if args.probe:
         do_probe(args)
         return 0
+    if args.touch_probe:
+        return do_touch_probe(args)
 
     app = App(args)
 
