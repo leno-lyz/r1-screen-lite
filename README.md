@@ -13,6 +13,7 @@
 
 - **免激活**：不需要授权码、不联网校验、不读任何授权文件
 - **四页界面**：状态总览 / 存储 / 网络 / 天气，点击或左右滑动翻页（触摸即唤醒，延迟约 40ms）
+- **顶部常显日期**：右上角大号时间下方固定显示 `2026-12-28` 这样的完整日期，四页一致
 - **触摸手势**：点击屏幕右侧 2/3 → 下一页，点击左侧 1/3 → 上一页；左滑下一页、右滑上一页
 - **真实硬件数据**：`coretemp` CPU 温度、`nvme`/`drivetemp` 硬盘温度、`/proc` 网络速率与负载、`statvfs` 存储卷用量
 - **天气页**：中国天气网为主源（中文现象、AQI、日出日落）＋ open-meteo 备用，失败时沿用缓存；自动生成「明天带伞 / 降温 / 温差 / 空气质量」提醒
@@ -49,7 +50,7 @@ sudo PYTHONPATH=/opt/r1screen/vendor python3 /opt/r1screen/r1screen.py --touch-p
 在 NAS 上开 SSH（飞牛：设置 → SSH），用 `admin` 登录后直接执行：
 
 ```bash
-curl -L -o r1.tar.gz https://github.com/leno-lyz/r1-screen-lite/releases/download/v1.3.0/r1screen-lite-1.3.0-x86.tar.gz
+curl -L -o r1.tar.gz https://github.com/leno-lyz/r1-screen-lite/releases/download/v1.3.1/r1screen-lite-1.3.1-x86.tar.gz
 mkdir -p ~/r1 && tar -xzf r1.tar.gz -C ~/r1
 cd ~/r1/r1-screen-lite && sudo sh install.sh
 ```

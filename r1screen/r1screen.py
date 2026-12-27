@@ -51,7 +51,7 @@ except ImportError:  # pragma: no cover
         "  或让服务带 PYTHONPATH 指向本目录 vendor/x86_64（安装脚本已处理）\n")
     raise
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 # ----------------------------------------------------------------------------
 # 常量
@@ -1071,6 +1071,8 @@ class Renderer(object):
         d.text((66, 34), title, font=self.f.get(20), fill=DIM)
         d.text((W - 24, 30), time.strftime("%H:%M"), font=self.f.get(30, mono=True),
                fill=TXT, anchor="ra")
+        d.text((W - 24, 72), time.strftime("%Y-%m-%d"), font=self.f.get(13, mono=True),
+               fill=FAINT, anchor="ra")
         d.line([24, 92, W - 24, 92], fill=BORDER, width=1)
         d.line([24, 92, 78, 92], fill=ACCENT, width=3)
         if subtitle:
@@ -1097,7 +1099,7 @@ class Renderer(object):
         # 日期 + 天气摘要（顶部一条，不占卡片空间）
         wx = m.get("weather") or {}
         wk = "一二三四五六日"[time.localtime().tm_wday]
-        d.text((24, 104), "%s 周%s" % (time.strftime("%m-%d"), wk),
+        d.text((24, 104), "周%s" % (wk),
                font=self.f.get(16), fill=DIM)
         if wx:
             bits = []
