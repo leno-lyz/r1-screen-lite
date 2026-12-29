@@ -1,7 +1,8 @@
 {
     "defaults": {
-        "run-as": "root"
+        "run-as": "package"
     },
     "username": "r1screen",
-    "groupname": "r1screen"
+    "groupname": "r1screen",
+    "join-groups": ["input", "video"]
 }

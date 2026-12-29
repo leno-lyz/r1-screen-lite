@@ -23,7 +23,10 @@ R1 Screen Lite —— 海康威视 R1（x86 / 飞牛 OS）前屏监控程序
 """
 
 import argparse
+import binascii
 import errno
+import hashlib
+import hmac
 import glob
 import json
 import math
@@ -33,12 +36,14 @@ import re
 import shutil
 import signal
 import socket
+import socketserver
 import struct
 import subprocess
 import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -51,7 +56,7 @@ except ImportError:  # pragma: no cover
         "  或让服务带 PYTHONPATH 指向本目录 vendor/x86_64（安装脚本已处理）\n")
     raise
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 
 # ----------------------------------------------------------------------------
 # 常量
@@ -1405,8 +1410,19 @@ class Renderer(object):
 # 屏幕硬件：帧缓冲 + 背光
 # ----------------------------------------------------------------------------
 class Screen(object):
-    def __init__(self):
+    """屏幕输出。
+
+    两种模式：
+      * hw_socket 给定（fnOS 应用包的默认方式）：本进程以普通包用户运行，
+        把整帧像素通过本机 Unix socket 交给特权助手 r1hw 写入 /dev/fb0，
+        自己完全不接触 /dev/fb0 与背光设备。
+      * 未给定（老的 install.sh 直装方式）：进程本身以 root 直接写设备。
+    """
+
+    def __init__(self, hw_socket=None):
         self.fd = None
+        self.sock = None
+        self.hw_socket = hw_socket
         self.stride = W * 4
         self.bpp = 32
         self.bl_brightness = None
@@ -1414,8 +1430,59 @@ class Screen(object):
         self.orig_brightness = None
         self._pad = None
 
+    # -- 特权通道 ----------------------------------------------------------
+    def _connect(self, quiet=False):
+        if self.sock is not None or not self.hw_socket:
+            return self.sock is not None
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(10)
+            s.connect(self.hw_socket)
+            self.sock = s
+            log("已连接硬件助手：%s" % self.hw_socket)
+            return True
+        except OSError as exc:
+            if not quiet:
+                log("连接硬件助手失败（%s）：%s" % (self.hw_socket, exc))
+            return False
+
+    def _send(self, header, payload=b""):
+        if not self._connect(quiet=True):
+            return False
+        try:
+            self.sock.sendall(header + payload)
+            return True
+        except OSError as exc:
+            log("硬件通道断开：%s" % exc)
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            return False
+
     # -- 帧缓冲 ------------------------------------------------------------
     def open(self):
+        if self.hw_socket:
+            base = "/sys/class/graphics/" + os.path.basename(FB_DEV)
+            stride = read_int(base + "/stride")
+            if stride and stride >= W * 4:
+                self.stride = stride
+            # 背光只读取上限值，写操作交给助手
+            if os.path.isdir(BACKLIGHT_DIR):
+                for name in sorted(os.listdir(BACKLIGHT_DIR)):
+                    p = os.path.join(BACKLIGHT_DIR, name, "brightness")
+                    if os.path.exists(p):
+                        self.bl_brightness = p
+                        mx = read_int(os.path.dirname(p) + "/max_brightness")
+                        if mx and mx > 0:
+                            self.bl_max = mx
+                        break
+            for _ in range(20):
+                if self._connect(quiet=True):
+                    return True
+                time.sleep(0.25)
+            return self._connect()
         if self.fd is not None:
             return True
         if not os.path.exists(FB_DEV):
@@ -1442,6 +1509,8 @@ class Screen(object):
 
     @property
     def ok(self):
+        if self.hw_socket:
+            return self.sock is not None
         return self.fd is not None
 
     def _encode(self, img):
@@ -1459,6 +1528,9 @@ class Screen(object):
         return img.tobytes("raw", "BGRX")
 
     def show(self, img):
+        if self.hw_socket:
+            data = self._encode(img)
+            return self._send(b"F %d\n" % len(data), data)
         if not self.ok:
             return False
         try:
@@ -1469,6 +1541,15 @@ class Screen(object):
             return False
 
     def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.sendall(b"Q\n")
+            except OSError:
+                pass
+            try:
+                self.sock.close()
+            finally:
+                self.sock = None
         if self.fd is not None:
             try:
                 os.close(self.fd)
@@ -1498,6 +1579,9 @@ class Screen(object):
         return True
 
     def set_percent(self, percent):
+        if self.hw_socket:
+            pct = int(round(clamp(percent, 0, 100)))
+            return self._send(b"B %d\n" % pct)
         if not self.bl_brightness:
             return False
         value = int(round(self.bl_max * clamp(percent, 0, 100) / 100.0))
@@ -1509,6 +1593,10 @@ class Screen(object):
         return write_int(self.bl_brightness, value)
 
     def restore(self):
+        if self.hw_socket:
+            if self.orig_brightness is not None and self.bl_max:
+                self._send(b"B %d\n" % int(round(100.0 * self.orig_brightness / self.bl_max)))
+            return
         if self.bl_brightness and self.orig_brightness is not None:
             write_int(self.bl_brightness, self.orig_brightness)
         if os.path.exists(BLANK_DEV):
@@ -1704,7 +1792,8 @@ DEFAULT_CONF = {
     "night_end": 0,
     "night_brightness": 15,
     "web_port": 8686,
-    "web_password": "",
+    "lan_access": False,        # 是否允许局域网访问 Web（默认仅 127.0.0.1）
+    "web_password": "",         # 已废弃：鉴权统一使用 token 文件，此字段仅为兼容保留
     "weather_city": WEATHER_CITY,   # 中国天气网城市代码，金昌=101160601
     "theme": "aurora",              # aurora / nebula / graphite / sunset
 }
@@ -1772,8 +1861,78 @@ def effective_brightness(cfg):
 
 
 # ----------------------------------------------------------------------------
-# Web 控制台
+# Web 控制台（默认仅本机监听 + 令牌鉴权）
+#   * 默认绑定 127.0.0.1，需要局域网访问时在配置里显式打开 lan_access
+#   * 所有请求都要令牌：网页用登录表单换 HttpOnly Cookie，脚本可用
+#     Authorization: Bearer <token>
+#   * 令牌在首次启动时随机生成，保存在 <conf dir>/token（0600）
 # ----------------------------------------------------------------------------
+SESSION_COOKIE = "r1s"
+SESSION_VALUE = "r1screen-session-v1"
+
+
+def load_token(path):
+    """读取或生成 32 字节随机令牌（十六进制 64 位），文件权限 0600。"""
+    try:
+        with open(path, "r") as f:
+            tok = f.read().strip()
+        if len(tok) >= 32:
+            return tok
+    except OSError:
+        pass
+    tok = binascii.hexlify(os.urandom(32)).decode()
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(tok + "\n")
+        os.chmod(path, 0o600)
+        log("已生成访问令牌：%s（%s）" % (path, tok[:8] + "…"))
+    except OSError as exc:
+        log("写令牌文件失败：%s" % exc)
+    return tok
+
+
+def session_cookie_value(token):
+    return hmac.new(token.encode(), SESSION_VALUE.encode(), hashlib.sha256).hexdigest()
+
+
+LOGIN_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>R1 Screen Lite · 登录</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#0a0d10;color:#e8eef4;min-height:100vh;display:flex;
+ align-items:center;justify-content:center;padding:24px;
+ font:15px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+.box{width:100%;max-width:420px;background:#141a20;border-radius:16px;padding:22px}
+h1{font-size:18px;margin:0 0 6px}
+.sub{color:#7c8a97;font-size:13px;margin-bottom:18px}
+input{width:100%;background:#0e141a;border:1px solid #24303a;color:#e8eef4;
+ border-radius:10px;padding:11px 12px;font-size:15px}
+button{margin-top:14px;width:100%;background:#3ddc97;color:#06170f;border:0;
+ border-radius:11px;padding:12px;font-size:15px;font-weight:600}
+.err{color:#ff7b85;font-size:13px;margin-top:12px;min-height:18px}
+.hint{color:#59666f;font-size:12px;margin-top:16px}
+code{background:#0e141a;padding:2px 6px;border-radius:6px;font-size:12px}
+</style></head><body>
+<div class="box">
+ <h1>R1 Screen Lite</h1>
+ <div class="sub">请输入访问令牌以继续</div>
+ <form method="post" action="login">
+  <input type="password" name="token" placeholder="访问令牌" autofocus autocomplete="current-password">
+  <button type="submit">登录</button>
+ </form>
+ <div class="err">__ERROR__</div>
+ <div class="hint">令牌保存在 NAS 的 <code>/vol*/…/apps/r1screen-lite/etc/token</code>，也可以在 SSH 里执行
+ <code>r1screen.py --show-token</code> 或查看应用日志获取。</div>
+</div></body></html>
+"""
+
 WEB_HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1802,9 +1961,11 @@ button:active{opacity:.8}
 .pb{margin:0;background:#1d2731;color:#e8eef4;border:0;border-radius:9px;
  padding:10px 0;font-size:13px;font-weight:500}
 .pb:active{background:#2b3844}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.out{color:#7c8a97;font-size:13px;background:#0e141a;border:1px solid #24303a;border-radius:9px;padding:8px 10px;flex:1}
 </style></head><body>
 <h1>R1 Screen Lite</h1>
-<div class="sub">前屏监控 · <span id="ver">-</span></div>
+<div class="sub">前屏监控 · <span id="ver">-</span> · 已登录</div>
 
 <div class="card">
  <div class="grid">
@@ -1849,7 +2010,24 @@ button:active{opacity:.8}
  <label>夜间亮度 %</label>
  <input type="number" id="night_brightness" min="0" max="100">
  <button id="save">保存设置</button>
- <div class="hint">改动即时生效，保存在 NAS 的 /etc/r1screen/config.json</div>
+ <div class="hint">改动即时生效，保存在应用自己的 etc/config.json</div>
+</div>
+
+<div class="card">
+ <label>网络访问范围</label>
+ <div class="row">
+  <div class="out" id="bind_info">-</div>
+ </div>
+ <label style="display:flex;align-items:center;gap:8px;margin-top:12px">
+  <input type="checkbox" id="lan_access" style="width:auto">
+  <span style="color:#e8eef4">允许局域网内其它设备访问（仍然需要令牌）</span>
+ </label>
+ <button id="save_net">保存并重启 Web 服务</button>
+ <div class="hint">默认只监听 127.0.0.1，即只能从 NAS 本机访问；开启后端口会对局域网开放，请务必保管好令牌。</div>
+</div>
+
+<div class="card">
+ <button id="logout" style="background:#2b3844;color:#e8eef4">退出登录</button>
 </div>
 
 <script>
@@ -1878,6 +2056,8 @@ async function loadConf(){
  $('page_seconds').value=c.page_seconds;
  $('night_start').value=c.night_start;$('night_end').value=c.night_end;
  $('night_brightness').value=c.night_brightness;
+ $('lan_access').checked=!!c.lan_access;
+ $('bind_info').textContent=c.lan_access?'0.0.0.0:'+c.web_port+'（局域网可访问）':'127.0.0.1:'+c.web_port+'（仅本机）';
 }
 $('brightness').oninput=e=>$('bl_v').textContent=e.target.value;
 $('brightness').onchange=e=>post({brightness:+e.target.value});
@@ -1888,6 +2068,8 @@ $('save').onclick=()=>post({
  night_end:+$('night_end').value,
  night_brightness:+$('night_brightness').value
 }).then(()=>$('save').textContent='已保存 ✓');
+$('save_net').onclick=()=>post({lan_access:$('lan_access').checked, restart_web:true});
+$('logout').onclick=async()=>{await fetch('logout',{method:'POST'});location.href='/';};
 async function post(body){
  return fetch('api/config',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify(body)});
@@ -1906,18 +2088,72 @@ loadConf();tick();setInterval(tick,3000);
 """
 
 
+class _UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """把标准库 HTTP 服务挂在 Unix socket 上（供 fnOS 统一网关反代）。"""
+
+    daemon_threads = True
+    allow_reuse_address = True
+    server_name = "r1screen"
+    server_port = 0
+
+
 class WebServer(threading.Thread):
     daemon = True
 
-    def __init__(self, app):
+    def __init__(self, app, token, token_path, gateway_socket=None):
         threading.Thread.__init__(self, name="web")
         self.app = app
+        self.token = token
+        self.token_path = token_path
+        self.gateway_socket = gateway_socket
+        self.gateway_prefix = "/app/" + os.environ.get("TRIM_APPNAME", "r1screen-lite")
+        self.unixd = None
         self.httpd = None
+        self.cookie = session_cookie_value(token)
+        self.fails = {}
+        self.fail_lock = threading.Lock()
 
+    # -- 鉴权 --------------------------------------------------------------
+    def _authed(self, handler):
+        if getattr(handler.server, "gateway", False):
+            # 网关已校验 NAS 登录态并转发用户 Header，这里以 Header 为准
+            return bool(handler.headers.get("X-Trim-Userid"))
+        cookies = handler.headers.get("Cookie", "")
+        for part in cookies.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == SESSION_COOKIE and hmac.compare_digest(v.strip(), self.cookie):
+                return True
+        auth = handler.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            import hmac as _h
+            if _h.compare_digest(auth[7:].strip(), self.token):
+                return True
+        return False
+
+    def _too_many(self, ip):
+        with self.fail_lock:
+            n, last = self.fails.get(ip, (0, 0.0))
+            if n >= 5 and time.time() - last < 60:
+                return True
+            return False
+
+    def _note_fail(self, ip):
+        with self.fail_lock:
+            n, _ = self.fails.get(ip, (0, 0.0))
+            self.fails[ip] = (n + 1, time.time())
+
+    def _note_ok(self, ip):
+        with self.fail_lock:
+            self.fails.pop(ip, None)
+
+    # -- 服务 --------------------------------------------------------------
     def run(self):
         app = self.app
         cfg = app.cfg
         port = int(cfg.get("web_port", 8686))
+        bind_lan = bool(cfg.get("lan_access", False))
+        addr = "0.0.0.0" if bind_lan else "127.0.0.1"
+        server = self
 
         class Handler(BaseHTTPRequestHandler):
             server_version = "r1screen/" + VERSION
@@ -1925,40 +2161,73 @@ class WebServer(threading.Thread):
             def log_message(self, fmt, *args):
                 pass
 
-            def _auth(self):
-                pwd = app.cfg.get("web_password", "")
-                if not pwd:
-                    return True
-                import base64
-                header = self.headers.get("Authorization", "")
-                if header.startswith("Basic "):
-                    try:
-                        raw = base64.b64decode(header[6:]).decode("utf-8", "replace")
-                        if raw.split(":", 1)[-1] == pwd:
-                            return True
-                    except Exception:
-                        pass
-                self.send_response(401)
-                self.send_header("WWW-Authenticate", 'Basic realm="r1screen"')
-                self.end_headers()
-                return False
+            def _ip(self):
+                return self.client_address[0] if self.client_address else "-"
 
-            def _send(self, code, body, ctype="application/json; charset=utf-8"):
+            def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
                 data = body if isinstance(body, bytes) else body.encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                for k, v in (extra or []):
+                    self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(data)
 
-            def do_GET(self):
-                if not self._auth():
-                    return
+            def _redirect(self, to, extra=None):
+                self.send_response(303)
+                self.send_header("Location", to)
+                self.send_header("Cache-Control", "no-store")
+                for k, v in (extra or []):
+                    self.send_header(k, v)
+                self.end_headers()
+
+            def _path_only(self):
                 path = self.path.split("?")[0]
+                if getattr(self.server, "gateway", False):
+                    prefix = getattr(self.server, "gateway_prefix", "")
+                    if prefix and path.startswith(prefix):
+                        path = path[len(prefix):] or "/"
+                return path
+
+            def _is_gateway(self):
+                return bool(getattr(self.server, "gateway", False))
+
+            def _admin(self):
+                if self._is_gateway():
+                    return self.headers.get("X-Trim-Isadmin", "").lower() == "true"
+                return True          # 持有令牌即视为管理员
+
+            def _same_origin(self):
+                if self._is_gateway():
+                    return True      # 网关已做会话校验，前缀由系统固定
+                origin = self.headers.get("Origin")
+                if not origin:
+                    return True
+                host = self.headers.get("Host", "")
+                return origin.split("//", 1)[-1] == host
+
+            def do_GET(self):
+                path = self._path_only()
                 if path in ("/", "/index.html"):
-                    self._send(200, WEB_HTML, "text/html; charset=utf-8")
-                elif path == "/api/status":
+                    if server._authed(self):
+                        self._send(200, WEB_HTML, "text/html; charset=utf-8")
+                    else:
+                        self._send(200, LOGIN_HTML.replace("__ERROR__", ""),
+                                   "text/html; charset=utf-8")
+                    return
+                if path == "/healthz":
+                    # 只返回存活状态，不含任何设备信息，供系统探活
+                    self._send(200, '{"ok":true}')
+                    return
+                if not server._authed(self):
+                    self._send(401, '{"ok":false,"error":"unauthorized"}')
+                    return
+                if path == "/api/status":
                     self._send(200, json.dumps(app.status_json()))
                 elif path == "/api/config":
                     self._send(200, json.dumps(app.cfg.data))
@@ -1966,17 +2235,41 @@ class WebServer(threading.Thread):
                     self._send(404, '{"ok":false}')
 
             def do_POST(self):
-                if not self._auth():
+                path = self._path_only()
+                if path == "/login":
+                    self._login()
                     return
-                if self.path.split("?")[0] != "/api/config":
+                if path == "/logout":
+                    self._redirect("/", [("Set-Cookie",
+                                          "%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+                                          % SESSION_COOKIE)])
+                    return
+                if not server._authed(self):
+                    self._send(401, '{"ok":false,"error":"unauthorized"}')
+                    return
+                if not self._same_origin():
+                    self._send(403, '{"ok":false,"error":"bad origin"}')
+                    return
+                if not self._admin():
+                    self._send(403, '{"ok":false,"error":"admin required"}')
+                    return
+                if path != "/api/config":
                     self._send(404, '{"ok":false}')
                     return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
+                    if length > 4096:
+                        self._send(413, '{"ok":false,"error":"too large"}')
+                        return
                     patch = json.loads(self.rfile.read(length) or b"{}")
+                    if not isinstance(patch, dict):
+                        raise ValueError
                 except Exception:
                     self._send(400, '{"ok":false,"error":"bad json"}')
                     return
+                patch = {k: v for k, v in patch.items()
+                         if k in app.cfg.data and k not in ("web_password",)}
+                restart = bool(patch.pop("restart_web", False))
                 data = app.cfg.update(patch)
                 goto = patch.get("goto_page")
                 if goto is not None:
@@ -1987,20 +2280,81 @@ class WebServer(threading.Thread):
                 if "theme" in patch:
                     app.render.set_theme(app.cfg.get("theme", "aurora"))
                 app.apply_brightness()
-                self._send(200, json.dumps({"ok": True, "config": data}))
+                self._send(200, json.dumps({"ok": True, "config": data,
+                                            "restart_web": restart}))
+                if restart:
+                    app.request_web_restart()
+
+            def _login(self):
+                ip = self._ip()
+                if server._too_many(ip):
+                    self._send(429, LOGIN_HTML.replace("__ERROR__", "尝试过于频繁，请 1 分钟后再试"),
+                               "text/html; charset=utf-8")
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length > 2048:
+                        raise ValueError
+                    raw = self.rfile.read(length).decode("utf-8", "replace")
+                except Exception:
+                    raw = ""
+                token = ""
+                for part in raw.split("&"):
+                    k, _, v = part.partition("=")
+                    if k == "token":
+                        token = urllib.parse.unquote_plus(v)
+                ok = bool(token) and hmac.compare_digest(token, server.token)
+                if not ok:
+                    server._note_fail(ip)
+                    time.sleep(0.4)
+                    self._send(401, LOGIN_HTML.replace("__ERROR__", "令牌不正确"),
+                               "text/html; charset=utf-8")
+                    return
+                server._note_ok(ip)
+                cookie = "%s=%s; Path=/; Max-Age=604800; HttpOnly; SameSite=Strict" % (
+                    SESSION_COOKIE, server.cookie)
+                self._redirect("/", [("Set-Cookie", cookie)])
+
+        # 统一网关入口：只开本机 Unix socket，由 fnOS 校验登录态后转发
+        if self.gateway_socket:
+            try:
+                if os.path.exists(self.gateway_socket):
+                    os.unlink(self.gateway_socket)
+                self.unixd = _UnixHTTPServer(self.gateway_socket, Handler)
+                self.unixd.ws = self
+                self.unixd.gateway = True
+                self.unixd.gateway_prefix = self.gateway_prefix
+                threading.Thread(target=self.unixd.serve_forever,
+                                 name="web-gateway", daemon=True).start()
+                log("统一网关入口：%s → %s" % (self.gateway_prefix, self.gateway_socket))
+            except Exception as exc:
+                log("网关 socket 创建失败（%s），仅保留本机端口" % exc)
+                self.unixd = None
 
         for attempt in range(3):
             try:
-                self.httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+                self.httpd = ThreadingHTTPServer((addr, port), Handler)
+                self.httpd.ws = self
+                self.httpd.gateway = False
                 break
             except OSError as exc:
-                log("Web 端口 %d 启动失败(%s)，10 秒后重试" % (port, exc))
+                err = exc
+                log("Web 端口 %s:%d 启动失败(%s)，10 秒后重试" % (addr, port, exc))
                 time.sleep(10)
         if self.httpd is None:
             log("Web 控制台未启动（不影响前屏显示）")
             return
-        log("Web 控制台：http://<NAS-IP>:%d" % port)
+        if bind_lan:
+            log("Web 控制台：http://<NAS-IP>:%d （已允许局域网，需令牌登录）" % port)
+        else:
+            log("Web 控制台：http://127.0.0.1:%d （仅本机，需令牌登录）" % port)
         self.httpd.serve_forever()
+
+    def stop_server(self):
+        if self.httpd is not None:
+            threading.Thread(target=self.httpd.shutdown, daemon=True).start()
+        if self.unixd is not None:
+            threading.Thread(target=self.unixd.shutdown, daemon=True).start()
 
 
 # ----------------------------------------------------------------------------
@@ -2010,12 +2364,16 @@ class App(object):
     def __init__(self, args):
         self.args = args
         self.cfg = Config(args.config or CONF_PATH)
+        self.token_path = (getattr(args, "token_file", None)
+                           or os.path.join(os.path.dirname(self.cfg.path), "token"))
+        self.token = "" if getattr(args, "no_web", False) else load_token(self.token_path)
+        self.web = None
         self.fonts = Fonts()
         self.render = Renderer(self.fonts)
         self.render.set_theme(self.cfg.get("theme", "aurora"))
         self.weather = Weather(self.cfg, simulate=args.simulate)
         self.metrics = Metrics(simulate=args.simulate, weather=self.weather)
-        self.screen = Screen()
+        self.screen = Screen(hw_socket=getattr(args, "hw_socket", None))
         self.page = 0
         self.pages = 4
         self.stop = threading.Event()
@@ -2123,8 +2481,11 @@ class App(object):
         self.screen.open_backlight()
         self.apply_brightness()
 
+        log("访问令牌位置：%s（首次启动自动生成，0600）" % self.token_path)
         if not self.args.no_web:
-            WebServer(self).start()
+            self.web = WebServer(self, self.token, self.token_path,
+                                 gateway_socket=getattr(self.args, "gateway_socket", None))
+            self.web.start()
 
         threading.Thread(target=watch_touch, args=(self.on_tap, self.on_swipe, self.stop),
                          name="touch", daemon=True).start()
@@ -2169,6 +2530,19 @@ class App(object):
             self.screen.close()
         except Exception:
             pass
+
+    def request_web_restart(self):
+        """配置改变监听范围后，重启 Web 线程（不动渲染与触摸）。"""
+        def _restart():
+            old = self.web
+            if old is not None:
+                old.stop_server()
+                time.sleep(1.2)
+            self.web = WebServer(self, self.token, self.token_path,
+                                 gateway_socket=getattr(self.args, "gateway_socket", None))
+            self.web.start()
+
+        threading.Thread(target=_restart, name="web-restart", daemon=True).start()
 
     def shutdown(self):
         self.stop.set()
@@ -2259,10 +2633,19 @@ def main():
     p.add_argument("--touch-probe", action="store_true", help="实时打印触摸手势后退出（调试）")
     p.add_argument("--simulate", action="store_true", help="使用模拟数据（调试用）")
     p.add_argument("--no-web", action="store_true", help="不启动 Web 控制台")
+    p.add_argument("--hw-socket", help="特权硬件助手的 Unix socket（fnOS 应用包使用）")
+    p.add_argument("--gateway-socket", help="fnOS 统一网关的 Unix socket 路径")
+    p.add_argument("--token-file", help="Web 访问令牌文件（默认与配置同目录的 token）")
+    p.add_argument("--show-token", action="store_true", help="打印 Web 访问令牌后退出")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args()
     _VERBOSE = args.verbose
 
+    if args.show_token:
+        path = args.token_file or os.path.join(
+            os.path.dirname(args.config or CONF_PATH), "token")
+        print(load_token(path))
+        return 0
     if args.preview:
         do_preview(args)
         return 0

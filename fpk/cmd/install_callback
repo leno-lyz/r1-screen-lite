@@ -1,9 +1,24 @@
 #!/bin/sh
-# 安装后回调：检查 Pillow 是否可用（vendor 已内置 wheel，失败则尝试系统包）
+# 安装后回调（root）：
+#   1) 准备 var/etc 目录并交给应用包用户，保证降权后仍可写配置与令牌
+#   2) 检查 vendor 里的 Pillow 是否可用
 set -u
 APPDIR="${TRIM_APPDEST:-}"
 VARDIR="${TRIM_PKGVAR:-}"
-mkdir -p "${VARDIR}" 2>/dev/null || true
+ETCDIR="${TRIM_PKGETC:-}"
+APPUSER="${TRIM_USERNAME:-r1screen-lite}"
+RUNGROUP="${TRIM_GROUPNAME:-${APPUSER}}"
+
+mkdir -p "${VARDIR}" "${ETCDIR}" "${VARDIR}/run" 2>/dev/null || true
+chown -R "${APPUSER}:${RUNGROUP}" "${VARDIR}" "${ETCDIR}" 2>/dev/null || true
+chmod 750 "${ETCDIR}" 2>/dev/null || true
+
+# 网关 socket 要由应用包用户在 target 目录里创建，只放开目录写权限
+if [ -n "${APPDIR}" ]; then
+    chown "${APPUSER}:${RUNGROUP}" "${APPDIR}" 2>/dev/null || true
+    chmod 750 "${APPDIR}" 2>/dev/null || true
+fi
+
 LOG="${VARDIR}/install.log"
 if [ -n "${APPDIR}" ]; then
     if ! PYTHONPATH="${APPDIR}/vendor" /usr/bin/python3 -c "import PIL" >> "${LOG}" 2>&1; then

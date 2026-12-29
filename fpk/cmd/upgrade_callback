@@ -1,6 +1,15 @@
 #!/bin/sh
-# 升级后：var 下数据跨版本保留，无需迁移
+# 升级后（root）：修正目录属主，保证降权后的应用仍能写配置与令牌
 set -u
 VARDIR="${TRIM_PKGVAR:-}"
-mkdir -p "${VARDIR}" 2>/dev/null || true
+ETCDIR="${TRIM_PKGETC:-}"
+APPUSER="${TRIM_USERNAME:-r1screen-lite}"
+RUNGROUP="${TRIM_GROUPNAME:-${APPUSER}}"
+mkdir -p "${VARDIR}" "${ETCDIR}" "${VARDIR}/run" 2>/dev/null || true
+chown -R "${APPUSER}:${RUNGROUP}" "${VARDIR}" "${ETCDIR}" 2>/dev/null || true
+chmod 750 "${ETCDIR}" 2>/dev/null || true
+if [ -n "${TRIM_APPDEST:-}" ]; then
+    chown "${APPUSER}:${RUNGROUP}" "${TRIM_APPDEST}" 2>/dev/null || true
+    chmod 750 "${TRIM_APPDEST}" 2>/dev/null || true
+fi
 exit 0
