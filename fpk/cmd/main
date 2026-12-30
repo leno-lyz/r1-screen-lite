@@ -82,7 +82,9 @@ start() {
         systemctl disable r1screen >/dev/null 2>&1 || true
     fi
     ensure_conf
-    export PYTHONPATH="${APPDIR}/vendor:${PYTHONPATH:-}"
+    # vendor 按架构分子目录（vendor/x86_64、vendor/aarch64），两个路径都加上
+    ARCH="$(uname -m 2>/dev/null || echo unknown)"
+    export PYTHONPATH="${APPDIR}/vendor/${ARCH}:${APPDIR}/vendor:${PYTHONPATH:-}"
 
     # 1) 特权硬件小助手（root，仅 fb / 背光 + 本地 socket）
     if ! hw_running; then
