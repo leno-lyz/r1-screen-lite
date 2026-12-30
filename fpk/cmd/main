@@ -10,6 +10,18 @@
 #       - r1screen.py：以应用包用户（run-as=package）运行，负责采集、渲染、
 #                      触摸、Web 服务与配置，完全不接触 /dev/fb0 与背光。
 set -u
+# App Center 启动时的 PATH 可能极简，这里显式补全，所有外部命令用绝对路径
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+export PATH
+
+RUNUSER_BIN=""
+for c in /usr/sbin/runuser /sbin/runuser /usr/bin/runuser /bin/runuser; do
+    if [ -x "$c" ]; then RUNUSER_BIN="$c"; break; fi
+done
+SU_BIN=""
+for c in /bin/su /usr/bin/su; do
+    if [ -x "$c" ]; then SU_BIN="$c"; break; fi
+done
 
 APPNAME="${TRIM_APPNAME:-r1screen-lite}"
 APPDIR="${TRIM_APPDEST:-/var/apps/${APPNAME}/target}"
@@ -93,13 +105,13 @@ start() {
     fi
 
     # 2) 应用本体：降权到包用户运行（Web 与渲染进程都不是 root）
-    if command -v runuser >/dev/null 2>&1; then
-        nohup runuser -u "${APPUSER}" -- env PYTHONPATH="${PYTHONPATH}" \
+    if [ -n "${RUNUSER_BIN}" ]; then
+        nohup "${RUNUSER_BIN}" -u "${APPUSER}" -- /usr/bin/env PYTHONPATH="${PYTHONPATH}" \
             "${PY}" "${APPDIR}/r1screen.py" --config "${CONF}" --token-file "${TOKEN}" \
             --hw-socket "${SOCK}" --gateway-socket "${APPDIR}/app.sock" \
             >> "${LOGFILE}" 2>&1 &
     else
-        nohup su -s /bin/sh "${APPUSER}" -c "PYTHONPATH='${PYTHONPATH}' exec '${PY}' '${APPDIR}/r1screen.py' --config '${CONF}' --token-file '${TOKEN}' --hw-socket '${SOCK}' --gateway-socket '${APPDIR}/app.sock'" \
+        nohup "${SU_BIN}" -s /bin/sh "${APPUSER}" -c "PYTHONPATH='${PYTHONPATH}' exec '${PY}' '${APPDIR}/r1screen.py' --config '${CONF}' --token-file '${TOKEN}' --hw-socket '${SOCK}' --gateway-socket '${APPDIR}/app.sock'" \
             >> "${LOGFILE}" 2>&1 &
     fi
     echo $! > "${PIDFILE}"
