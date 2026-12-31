@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")"
 
 # 1. 同步运行时代码（仓库里不重复存放 vendor，避免 7MB 冗余）
-rm -rf app/vendor app/r1screen.py
+rm -rf app/vendor app/r1screen.py app/r1hw.py
 mkdir -p app
 cp ../r1screen/r1screen.py app/
 cp -r ../vendor app/

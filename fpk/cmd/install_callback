@@ -1,29 +1,54 @@
 #!/bin/sh
-# 安装后回调（root）：
-#   1) 准备 var/etc 目录并交给应用包用户，保证降权后仍可写配置与令牌
-#   2) 检查 vendor 里的 Pillow 是否可用
+# 安装后回调（系统以 root 执行）：
+#   1) 准备 var/etc/target 目录并交给应用包用户，保证非 root 运行时可写配置、令牌与网关 socket
+#   2) 落地 udev 规则：把前屏背光 brightness 与前屏 blank 节点改为 video 组可写
+#      （应用以包用户运行，靠 join-groups video 拿组权限，全程不需要 root）
+#   3) 立即对当前已存在的节点生效，并检查 vendor 里的 Pillow
 set -u
-APPDIR="${TRIM_APPDEST:-}"
+
+APPDIR="${TRIM_PKGDEST:-${TRIM_APPDEST:-}}"
 VARDIR="${TRIM_PKGVAR:-}"
 ETCDIR="${TRIM_PKGETC:-}"
-APPUSER="${TRIM_USERNAME:-r1screen-lite}"
+APPUSER="${TRIM_USERNAME:-r1screen}"
 RUNGROUP="${TRIM_GROUPNAME:-${APPUSER}}"
+RULE="/etc/udev/rules.d/99-r1screen-backlight.rules"
+
+LOG="${VARDIR}/install.log"
 
 mkdir -p "${VARDIR}" "${ETCDIR}" "${VARDIR}/run" 2>/dev/null || true
 chown -R "${APPUSER}:${RUNGROUP}" "${VARDIR}" "${ETCDIR}" 2>/dev/null || true
 chmod 750 "${ETCDIR}" 2>/dev/null || true
 
-# 网关 socket 要由应用包用户在 target 目录里创建，只放开目录写权限
 if [ -n "${APPDIR}" ]; then
     chown "${APPUSER}:${RUNGROUP}" "${APPDIR}" 2>/dev/null || true
     chmod 750 "${APPDIR}" 2>/dev/null || true
 fi
 
-LOG="${VARDIR}/install.log"
-if [ -n "${APPDIR}" ]; then
-    if ! PYTHONPATH="${APPDIR}/vendor" /usr/bin/python3 -c "import PIL" >> "${LOG}" 2>&1; then
-        PYTHONPATH="${APPDIR}/vendor" /usr/bin/python3 -m pip install --no-index \
-            --find-links "${APPDIR}/vendor/x86_64" Pillow >> "${LOG}" 2>&1 || true
-    fi
+# ---- 设备权限：只把背光/blank 节点开放给 video 组，不改动其它系统配置 ----
+cat > "${RULE}" <<'EOF'
+# R1 Screen Lite：前屏背光与 blank 节点允许 video 组读写（应用以包用户运行）
+ACTION=="add|change", SUBSYSTEM=="backlight", RUN+="/bin/sh -c 'chgrp video /sys/class/backlight/%k/brightness; chmod 0664 /sys/class/backlight/%k/brightness'"
+ACTION=="add|change", SUBSYSTEM=="graphics", KERNEL=="fb0", RUN+="/bin/sh -c 'chgrp video /sys/class/graphics/fb0/blank; chmod 0664 /sys/class/graphics/fb0/blank'"
+EOF
+chmod 644 "${RULE}" 2>/dev/null || true
+
+# 立即生效（本次安装无需重启）
+for f in /sys/class/backlight/*/brightness /sys/class/graphics/fb0/blank; do
+    [ -e "$f" ] || continue
+    chgrp video "$f" 2>/dev/null || true
+    chmod 0664 "$f" 2>/dev/null || true
+done
+UDEVADM="$(command -v udevadm 2>/dev/null || true)"
+if [ -n "${UDEVADM}" ]; then
+    "${UDEVADM}" control --reload-rules >/dev/null 2>&1 || true
+    "${UDEVADM}" trigger --subsystem-match=backlight >/dev/null 2>&1 || true
+    "${UDEVADM}" trigger --subsystem-match=graphics >/dev/null 2>&1 || true
 fi
+
+# ---- 依赖自检：vendor 里按架构的 Pillow 能否加载 ----
+if [ -n "${APPDIR}" ]; then
+    ARCH="$(uname -m 2>/dev/null || echo x86_64)"
+    PYTHONPATH="${APPDIR}/vendor/${ARCH}:${APPDIR}/vendor" /usr/bin/python3 -c "import PIL; print(PIL.__version__)" >> "${LOG}" 2>&1 || true
+fi
+
 exit 0

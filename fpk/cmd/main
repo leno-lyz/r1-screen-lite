@@ -2,49 +2,45 @@
 # R1 Screen Lite —— fnOS 生命周期脚本
 # 契约：start|stop|status，退出码 0=成功/运行中，1=失败，3=未运行
 #
-# 权限模型（v1.4.0）：
-#   * 本脚本由系统以 root 执行，只做目录准备与进程托管；
-#   * 长期运行的两个进程职责分离：
-#       - r1hw.py    ：root，但只做两件事：写 /dev/fb0、写背光。只监听本机
-#                      Unix socket（0660），不联网、不读配置、不渲染；
-#       - r1screen.py：以应用包用户（run-as=package）运行，负责采集、渲染、
-#                      触摸、Web 服务与配置，完全不接触 /dev/fb0 与背光。
+# 权限模型（v1.4.2，纯非 root，不做任何身份切换）：
+#   * 本脚本由系统以「应用包用户」身份执行（config/privilege: run-as=package），
+#     因此这里不调用、也不允许调用 runuser / su / sudo，所有进程都以声明身份运行。
+#   * 帧缓冲：/dev/fb0 为 root:video 0660，应用通过 join-groups 加入 video 组，
+#     以组权限直接写整帧像素。
+#   * 触摸：/dev/input/event* 为 root:input 0660，应用加入 input 组读取。
+#   * 背光：/sys/class/backlight/*/brightness 属主为 root。安装/升级回调（系统以 root
+#     执行）落地一条 udev 规则，把该节点改成 video 组可写；应用以组权限写亮度。
+#     规则未生效时只记录告警并跳过亮度调节，不影响出图。
 set -u
-# App Center 启动时的 PATH 可能极简，这里显式补全，所有外部命令用绝对路径
+
+# App Center 启动环境可能极简，先补全 PATH，外部命令一律绝对路径
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 export PATH
 
-RUNUSER_BIN=""
-for c in /usr/sbin/runuser /sbin/runuser /usr/bin/runuser /bin/runuser; do
-    if [ -x "$c" ]; then RUNUSER_BIN="$c"; break; fi
-done
-SU_BIN=""
-for c in /bin/su /usr/bin/su; do
-    if [ -x "$c" ]; then SU_BIN="$c"; break; fi
-done
-
 APPNAME="${TRIM_APPNAME:-r1screen-lite}"
-APPDIR="${TRIM_APPDEST:-/var/apps/${APPNAME}/target}"
+APPDIR="${TRIM_PKGDEST:-${TRIM_APPDEST:-/var/apps/${APPNAME}/target}}"
 VARDIR="${TRIM_PKGVAR:-/var/apps/${APPNAME}/var}"
 ETCDIR="${TRIM_PKGETC:-/var/apps/${APPNAME}/etc}"
 PORT="${TRIM_SERVICE_PORT:-8686}"
-APPUSER="${TRIM_USERNAME:-${APPNAME}}"
-RUNGROUP="${TRIM_GROUPNAME:-${APPUSER}}"
-# 助手 socket 的属组用数字 gid，避免组名大小写/不存在时 chown 失败
-RGID="$(id -g "${APPUSER}" 2>/dev/null || echo 0)"
 
 CONF="${ETCDIR}/config.json"
 TOKEN="${ETCDIR}/token"
 RUNDIR="${VARDIR}/run"
-SOCK="${RUNDIR}/hw.sock"
 PIDFILE="${VARDIR}/r1screen.pid"
-HPIDFILE="${VARDIR}/r1hw.pid"
 LOGFILE="${VARDIR}/r1screen.log"
 PY="${R1_PYTHON:-/usr/bin/python3}"
+FB_DEV="/dev/fb0"
+
+say() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [main] $*" >> "${LOGFILE}" 2>/dev/null || true
+}
 
 mkdir -p "${VARDIR}" "${ETCDIR}" "${RUNDIR}" 2>/dev/null || true
-chown -R "${APPUSER}:${RUNGROUP}" "${VARDIR}" "${ETCDIR}" 2>/dev/null || true
-chmod 750 "${ETCDIR}" 2>/dev/null || true
+
+if [ ! -x "${PY}" ]; then
+    say "缺少 python3：${PY}"
+    exit 1
+fi
 
 is_running() {
     [ -f "${PIDFILE}" ] || return 1
@@ -53,75 +49,53 @@ is_running() {
     kill -0 "${pid}" 2>/dev/null
 }
 
-hw_running() {
-    [ -f "${HPIDFILE}" ] || return 1
-    pid=$(cat "${HPIDFILE}" 2>/dev/null)
-    [ -n "${pid}" ] || return 1
-    kill -0 "${pid}" 2>/dev/null
-}
-
 ensure_conf() {
     # 首次安装时按申请到的端口生成配置；已存在则保留用户设置
     if [ ! -f "${CONF}" ]; then
-        printf '{\n  "web_port": %s,\n  "brightness": 70,\n  "theme": "aurora",\n  "lan_access": false\n}\n' "${PORT}" > "${CONF}"
-        chown "${APPUSER}:${RUNGROUP}" "${CONF}" 2>/dev/null || true
+        printf '{\n  "web_port": %s,\n  "brightness": 70,\n  "theme": "aurora",\n  "lan_access": false\n}\n' "${PORT}" > "${CONF}" 2>/dev/null || true
         chmod 640 "${CONF}" 2>/dev/null || true
     fi
 }
 
+check_devices() {
+    if [ ! -c "${FB_DEV}" ]; then
+        say "找不到前屏帧缓冲 ${FB_DEV}"
+        return 1
+    fi
+    if [ ! -w "${FB_DEV}" ]; then
+        say "无写权限：${FB_DEV}（用户 $(id -un 2>/dev/null)，组 $(id -Gn 2>/dev/null)），请确认应用已加入 video 组"
+        return 1
+    fi
+    return 0
+}
+
 start() {
     if is_running; then
-        return 0
+        exit 0
     fi
-    # 避免与 SSH 方式装的 systemd 服务抢同一块屏
-    if command -v systemctl >/dev/null 2>&1; then
-        if systemctl is-active --quiet r1screen 2>/dev/null; then
-            systemctl stop r1screen 2>/dev/null || true
-            echo "已暂停旧的 systemd 服务 r1screen，避免重复写前屏" >> "${LOGFILE}"
-        fi
-        systemctl disable r1screen >/dev/null 2>&1 || true
-    fi
+    check_devices || exit 1
     ensure_conf
+
     # vendor 按架构分子目录（vendor/x86_64、vendor/aarch64），两个路径都加上
     ARCH="$(uname -m 2>/dev/null || echo unknown)"
     export PYTHONPATH="${APPDIR}/vendor/${ARCH}:${APPDIR}/vendor:${PYTHONPATH:-}"
 
-    # 1) 特权硬件小助手（root，仅 fb / 背光 + 本地 socket）
-    if ! hw_running; then
-        rm -f "${SOCK}"
-        nohup "${PY}" "${APPDIR}/r1hw.py" --socket "${SOCK}" --group "${RGID}" \
-            >> "${VARDIR}/r1hw.log" 2>&1 &
-        echo $! > "${HPIDFILE}"
-        i=0
-        while [ ${i} -lt 20 ]; do
-            [ -S "${SOCK}" ] && break
-            sleep 1
-            i=$((i + 1))
-        done
-        if [ ! -S "${SOCK}" ]; then
-            echo "硬件助手未能创建 ${SOCK}，请查看 ${VARDIR}/r1hw.log" >> "${LOGFILE}"
-            exit 1
-        fi
-        chown "0:${RGID}" "${SOCK}" 2>/dev/null || true
-        chmod 660 "${SOCK}" 2>/dev/null || true
-    fi
+    # 网关 socket 由本进程在 target 目录创建，启动前清掉上次残留
+    rm -f "${APPDIR}/app.sock" "${PIDFILE}" 2>/dev/null || true
 
-    # 2) 应用本体：降权到包用户运行（Web 与渲染进程都不是 root）
-    if [ -n "${RUNUSER_BIN}" ]; then
-        nohup "${RUNUSER_BIN}" -u "${APPUSER}" -- /usr/bin/env PYTHONPATH="${PYTHONPATH}" \
-            "${PY}" "${APPDIR}/r1screen.py" --config "${CONF}" --token-file "${TOKEN}" \
-            --hw-socket "${SOCK}" --gateway-socket "${APPDIR}/app.sock" \
-            >> "${LOGFILE}" 2>&1 &
-    else
-        nohup "${SU_BIN}" -s /bin/sh "${APPUSER}" -c "PYTHONPATH='${PYTHONPATH}' exec '${PY}' '${APPDIR}/r1screen.py' --config '${CONF}' --token-file '${TOKEN}' --hw-socket '${SOCK}' --gateway-socket '${APPDIR}/app.sock'" \
-            >> "${LOGFILE}" 2>&1 &
-    fi
-    echo $! > "${PIDFILE}"
+    nohup "${PY}" "${APPDIR}/r1screen.py" \
+        --config "${CONF}" \
+        --token-file "${TOKEN}" \
+        --gateway-socket "${APPDIR}/app.sock" \
+        >> "${LOGFILE}" 2>&1 &
+    pid=$!
+    echo "${pid}" > "${PIDFILE}"
     sleep 2
     if is_running; then
+        say "已启动 pid=${pid}"
         exit 0
     fi
-    echo "应用启动失败，详见 ${LOGFILE}" >> "${LOGFILE}"
+    say "启动失败，请查看 ${LOGFILE}"
     exit 1
 }
 
@@ -142,8 +116,8 @@ stop_proc() {
 
 stop() {
     stop_proc "${PIDFILE}"
-    stop_proc "${HPIDFILE}"
-    rm -f "${SOCK}"
+    rm -f "${APPDIR}/app.sock" 2>/dev/null || true
+    say "已停止"
     exit 0
 }
 
@@ -151,6 +125,6 @@ case "${1:-}" in
     start)  start ;;
     stop)   stop ;;
     status)
-        if is_running && hw_running; then exit 0; else exit 3; fi ;;
+        if is_running; then exit 0; else exit 3; fi ;;
     *)      echo "usage: main start|stop|status" >&2; exit 1 ;;
 esac

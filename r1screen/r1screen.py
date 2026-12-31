@@ -56,7 +56,7 @@ except ImportError:  # pragma: no cover
         "  或让服务带 PYTHONPATH 指向本目录 vendor/x86_64（安装脚本已处理）\n")
     raise
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 
 # ----------------------------------------------------------------------------
 # 常量
@@ -1503,7 +1503,10 @@ class Screen(object):
             log("警告：打开 %s 失败: %s" % (FB_DEV, exc))
             return False
         # 关掉文字控制台的闪烁光标，避免叠在画面上的小白块
-        write_int("/sys/class/graphics/fbcon/cursor_blink", 0)
+        # （非 root 运行无写权限时静默跳过，不影响出图）
+        _cursor = "/sys/class/graphics/fbcon/cursor_blink"
+        if os.access(_cursor, os.W_OK):
+            write_int(_cursor, 0)
         log("帧缓冲就绪：%dx%d stride=%d bpp=%d" % (W, H, self.stride, self.bpp))
         return True
 
