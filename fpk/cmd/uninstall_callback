@@ -1,13 +1,13 @@
 #!/bin/sh
-# 卸载后（系统以 root 执行）：移除设备权限规则，按向导选择保留或删除运行数据
+# 卸载后回调 —— 系统按 run-as=root 执行：移除 udev 规则并 reload
 set -u
-VARDIR="${TRIM_PKGVAR:-}"
 RULE="/etc/udev/rules.d/99-r1screen-backlight.rules"
+VARDIR="${TRIM_PKGVAR:-}"
 
 if [ -f "${RULE}" ]; then
-    rm -f "${RULE}" 2>/dev/null || true
-    UDEVADM="$(command -v udevadm 2>/dev/null || true)"
-    [ -n "${UDEVADM}" ] && "${UDEVADM}" control --reload-rules >/dev/null 2>&1 || true
+    rm -f "${RULE}" 2>/dev/null || echo "r1screen-lite: 警告：无法删除 ${RULE}" >&2
+    udevadm_bin="$(command -v udevadm 2>/dev/null || echo /usr/bin/udevadm)"
+    [ -x "${udevadm_bin}" ] && "${udevadm_bin}" control --reload-rules >/dev/null 2>&1 || true
 fi
 
 if [ "${wizard_data_action:-keep}" = "delete" ] && [ -n "${VARDIR}" ]; then

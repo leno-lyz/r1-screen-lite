@@ -1,5 +1,5 @@
 appname=r1screen-lite
-version=1.4.2
+version=1.4.3
 display_name=R1 前屏监控
 desc=海康威视 R1 前面板 376x960 小屏监控。无需激活：直接写帧缓冲与背光，显示 CPU 温度、硬盘温度、存储用量、网络速率与天气，支持手指/自动翻页、四套主题与手机端 Web 控制台。<br>开源 MIT，不含任何厂商服务依赖。
 platform=all
@@ -13,4 +13,4 @@ desktop_applaunchname=r1screen-lite.main
 service_port=8686
 checkport=true
 ctl_stop=true
-changelog=1.4.2 权限模型改为纯非 root：应用以包用户身份直接运行，移除 runuser/su 提权与 root 硬件助手，改为通过 video 组直接写帧缓冲、udev 规则开放背光节点；修复 ARM 上 runuser 报 may not be used by non-root users 导致启动失败；1.4.1 manifest os_min_version>=1.1.3100；1.4.0 Web 接口令牌鉴权与统一网关
+changelog=1.4.3 改用官方 Root 模式生命周期：config/privilege run-as=root，安装/升级/卸载回调以 root 完成 udev 背光与 blank 节点权限配置，失败时返回明确错误不再静默继续；cmd/main 仅在 root 下做短时特权准备，随后用 setpriv（回退 runuser）把长驻服务原地降权到应用包用户（video/input 组）运行，不留任何 root 常驻进程；1.4.2 移除 runuser 提权与 root 硬件助手；1.4.1 os_min_version>=1.1.3100；1.4.0 Web 令牌鉴权与统一网关

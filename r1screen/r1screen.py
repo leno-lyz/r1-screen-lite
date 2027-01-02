@@ -56,7 +56,7 @@ except ImportError:  # pragma: no cover
         "  或让服务带 PYTHONPATH 指向本目录 vendor/x86_64（安装脚本已处理）\n")
     raise
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 
 # ----------------------------------------------------------------------------
 # 常量

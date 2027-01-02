@@ -2,15 +2,17 @@
 # R1 Screen Lite —— fnOS 生命周期脚本
 # 契约：start|stop|status，退出码 0=成功/运行中，1=失败，3=未运行
 #
-# 权限模型（v1.4.2，纯非 root，不做任何身份切换）：
-#   * 本脚本由系统以「应用包用户」身份执行（config/privilege: run-as=package），
-#     因此这里不调用、也不允许调用 runuser / su / sudo，所有进程都以声明身份运行。
-#   * 帧缓冲：/dev/fb0 为 root:video 0660，应用通过 join-groups 加入 video 组，
-#     以组权限直接写整帧像素。
-#   * 触摸：/dev/input/event* 为 root:input 0660，应用加入 input 组读取。
-#   * 背光：/sys/class/backlight/*/brightness 属主为 root。安装/升级回调（系统以 root
-#     执行）落地一条 udev 规则，把该节点改成 video 组可写；应用以组权限写亮度。
-#     规则未生效时只记录告警并跳过亮度调节，不影响出图。
+# 权限模型（v1.4.3，按飞牛官方「Root 模式」规范）：
+#   * config/privilege: run-as=root。本脚本仅做短时的特权准备（设备节点权限、
+#     /dev/fb0 存在性校验），随后立刻用 setpriv/runuser 把长驻服务降权到应用包用户
+#     （$TRIM_USERNAME，join-groups: video,input）运行。
+#   * 帧缓冲 /dev/fb0 为 root:video 0660 → 包用户凭 video 组直接写整帧。
+#   * 触摸 /dev/input/event* 为 root:input 0660 → 包用户凭 input 组读取。
+#   * 背光 /sys/class/backlight/*/brightness 与 /sys/class/graphics/fb0/blank
+#     为 root 独写 → 由本脚本（root）落地 udev 规则并把现存节点改为 video 组
+#     0664，之后包用户靠组权限调节背光；早期版本该动作放在安装回调里执行，
+#     但回调以包用户身份运行时无法写入 /etc/udev/rules.d，故改在此处由 root 完成。
+#   * 任何特权准备失败都明确报错并返回非 0，不做静默降级。
 set -u
 
 # App Center 启动环境可能极简，先补全 PATH，外部命令一律绝对路径
@@ -22,20 +24,28 @@ APPDIR="${TRIM_PKGDEST:-${TRIM_APPDEST:-/var/apps/${APPNAME}/target}}"
 VARDIR="${TRIM_PKGVAR:-/var/apps/${APPNAME}/var}"
 ETCDIR="${TRIM_PKGETC:-/var/apps/${APPNAME}/etc}"
 PORT="${TRIM_SERVICE_PORT:-8686}"
+APPUSER="${TRIM_USERNAME:-r1screen}"
+RUNGROUP="${TRIM_GROUPNAME:-${APPUSER}}"
 
 CONF="${ETCDIR}/config.json"
 TOKEN="${ETCDIR}/token"
 RUNDIR="${VARDIR}/run"
 PIDFILE="${VARDIR}/r1screen.pid"
 LOGFILE="${VARDIR}/r1screen.log"
+SOCK="${APPDIR}/app.sock"
 PY="${R1_PYTHON:-/usr/bin/python3}"
 FB_DEV="/dev/fb0"
+RULE="/etc/udev/rules.d/99-r1screen-backlight.rules"
 
 say() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') [main] $*" >> "${LOGFILE}" 2>/dev/null || true
 }
 
 mkdir -p "${VARDIR}" "${ETCDIR}" "${RUNDIR}" 2>/dev/null || true
+
+ME_UID="$(id -u 2>/dev/null || echo 0)"
+IS_ROOT=0
+[ "${ME_UID}" = "0" ] && IS_ROOT=1
 
 if [ ! -x "${PY}" ]; then
     say "缺少 python3：${PY}"
@@ -49,11 +59,83 @@ is_running() {
     kill -0 "${pid}" 2>/dev/null
 }
 
+# 找到 runuser（util-linux），找不到再看 su
+RUNUSER_BIN=""
+find_runuser() {
+    for cand in /usr/sbin/runuser /sbin/runuser /usr/bin/runuser /bin/runuser; do
+        if [ -x "${cand}" ]; then
+            RUNUSER_BIN="${cand}"
+            return 0
+        fi
+    done
+    cand="$(command -v runuser 2>/dev/null || true)"
+    if [ -n "${cand}" ] && [ -x "${cand}" ]; then
+        RUNUSER_BIN="${cand}"
+        return 0
+    fi
+    return 1
+}
+
+write_rule() {
+    # 幂等写入 udev 规则；失败返回 1
+    tmp="${RULE}.tmp.$$"
+    cat > "${tmp}" <<'EOF'
+# R1 Screen Lite：前屏背光与 blank 节点允许 video 组读写（服务以应用包用户运行）
+ACTION=="add|change", SUBSYSTEM=="backlight", RUN+="/bin/sh -c 'chgrp video /sys/class/backlight/%k/brightness; chmod 0664 /sys/class/backlight/%k/brightness'"
+ACTION=="add|change", SUBSYSTEM=="graphics", KERNEL=="fb0", RUN+="/bin/sh -c 'chgrp video /sys/class/graphics/fb0/blank; chmod 0664 /sys/class/graphics/fb0/blank'"
+EOF
+    if mv -f "${tmp}" "${RULE}" 2>/dev/null && chmod 0644 "${RULE}" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "${tmp}" 2>/dev/null || true
+    return 1
+}
+
+prepare_devices() {
+    # 仅 root 可执行：落地/刷新 udev 规则，并把当前已存在的节点开放给 video 组
+    if [ "${IS_ROOT}" != "1" ]; then
+        say "非 root 身份启动，跳过设备权限准备（规则应由安装/升级回调或 root 生命周期准备）"
+        return 0
+    fi
+    if ! write_rule; then
+        say "错误：无法写入 udev 规则 ${RULE}（需要 root 权限）"
+        echo "r1screen-lite: 无法写入 ${RULE}" >&2
+        return 1
+    fi
+    udevadm_bin="$(command -v udevadm 2>/dev/null || echo /usr/bin/udevadm)"
+    if [ -x "${udevadm_bin}" ]; then
+        "${udevadm_bin}" control --reload-rules >/dev/null 2>&1 || say "警告：udevadm control --reload-rules 失败"
+        "${udevadm_bin}" trigger --subsystem-match=backlight >/dev/null 2>&1 || true
+        "${udevadm_bin}" trigger --subsystem-match=graphics >/dev/null 2>&1 || true
+    fi
+    found=0
+    for f in /sys/class/backlight/*/brightness /sys/class/graphics/fb0/blank; do
+        [ -e "$f" ] || continue
+        found=1
+        if ! chgrp video "$f" 2>/dev/null || ! chmod 0664 "$f" 2>/dev/null; then
+            say "错误：无法设置 $f 的组权限"
+            echo "r1screen-lite: 无法设置 $f 的权限" >&2
+            return 1
+        fi
+    done
+    [ "${found}" = "0" ] && say "提示：本机未发现背光/blank 节点，跳过（不影响写屏）"
+    # 服务进程需要能在应用目录创建网关 socket 与读写配置
+    if [ -n "${APPDIR}" ] && [ -d "${APPDIR}" ]; then
+        chown "${APPUSER}:${RUNGROUP}" "${APPDIR}" 2>/dev/null || say "警告：无法调整 ${APPDIR} 属主"
+    fi
+    for d in "${VARDIR}" "${ETCDIR}" "${RUNDIR}"; do
+        chown "${APPUSER}:${RUNGROUP}" "${d}" 2>/dev/null || say "警告：无法调整 ${d} 属主"
+    done
+    touch "${LOGFILE}" 2>/dev/null || true
+    chown "${APPUSER}:${RUNGROUP}" "${LOGFILE}" 2>/dev/null || true
+    return 0
+}
+
 ensure_conf() {
-    # 首次安装时按申请到的端口生成配置；已存在则保留用户设置
     if [ ! -f "${CONF}" ]; then
         printf '{\n  "web_port": %s,\n  "brightness": 70,\n  "theme": "aurora",\n  "lan_access": false\n}\n' "${PORT}" > "${CONF}" 2>/dev/null || true
         chmod 640 "${CONF}" 2>/dev/null || true
+        chown "${APPUSER}:${RUNGROUP}" "${CONF}" 2>/dev/null || true
     fi
 }
 
@@ -62,7 +144,7 @@ check_devices() {
         say "找不到前屏帧缓冲 ${FB_DEV}"
         return 1
     fi
-    if [ ! -w "${FB_DEV}" ]; then
+    if [ "${IS_ROOT}" != "1" ] && [ ! -w "${FB_DEV}" ]; then
         say "无写权限：${FB_DEV}（用户 $(id -un 2>/dev/null)，组 $(id -Gn 2>/dev/null)），请确认应用已加入 video 组"
         return 1
     fi
@@ -74,25 +156,78 @@ start() {
         exit 0
     fi
     check_devices || exit 1
+    prepare_devices || exit 1
     ensure_conf
 
     # vendor 按架构分子目录（vendor/x86_64、vendor/aarch64），两个路径都加上
     ARCH="$(uname -m 2>/dev/null || echo unknown)"
     export PYTHONPATH="${APPDIR}/vendor/${ARCH}:${APPDIR}/vendor:${PYTHONPATH:-}"
 
-    # 网关 socket 由本进程在 target 目录创建，启动前清掉上次残留
-    rm -f "${APPDIR}/app.sock" "${PIDFILE}" 2>/dev/null || true
+    # 清掉上次残留的网关 socket 与 pid
+    rm -f "${SOCK}" "${PIDFILE}" 2>/dev/null || true
 
-    nohup "${PY}" "${APPDIR}/r1screen.py" \
-        --config "${CONF}" \
-        --token-file "${TOKEN}" \
-        --gateway-socket "${APPDIR}/app.sock" \
-        >> "${LOGFILE}" 2>&1 &
-    pid=$!
-    echo "${pid}" > "${PIDFILE}"
-    sleep 2
+    if [ "${IS_ROOT}" = "1" ]; then
+        # 取包用户 uid/gid，并选择降权工具：
+        #   优先 setpriv（原地 exec，不留 root 父进程，pid 即服务进程）
+        #   回退 runuser（util-linux，root 可调用）
+        APPUID="$(id -u "${APPUSER}" 2>/dev/null || true)"
+        APPGID="$(id -g "${APPUSER}" 2>/dev/null || true)"
+        if [ -z "${APPUID}" ] || [ -z "${APPGID}" ]; then
+            say "错误：找不到应用包用户 ${APPUSER}"
+            echo "r1screen-lite: 找不到应用包用户 ${APPUSER}" >&2
+            exit 1
+        fi
+        SETPRIV_BIN=""
+        for cand in /usr/bin/setpriv /bin/setpriv; do
+            if [ -x "${cand}" ]; then
+                SETPRIV_BIN="${cand}"
+                break
+            fi
+        done
+        if [ -n "${SETPRIV_BIN}" ]; then
+            nohup "${SETPRIV_BIN}" --reuid "${APPUID}" --regid "${APPGID}" --init-groups \
+                env "PYTHONPATH=${PYTHONPATH}" \
+                "${PY}" "${APPDIR}/r1screen.py" \
+                --config "${CONF}" \
+                --token-file "${TOKEN}" \
+                --gateway-socket "${SOCK}" \
+                >> "${LOGFILE}" 2>&1 &
+            echo "$!" > "${PIDFILE}"
+        else
+            find_runuser || {
+                say "错误：找不到 setpriv / runuser，无法把服务降权到 ${APPUSER} 运行"
+                echo "r1screen-lite: 找不到 setpriv / runuser，无法降权运行" >&2
+                exit 1
+            }
+            nohup "${RUNUSER_BIN}" -u "${APPUSER}" -- /bin/sh -c \
+                'pidfile=$1; shift; echo $$ > "$pidfile" || exit 1; exec "$@"' \
+                r1screen "${PIDFILE}" \
+                env "PYTHONPATH=${PYTHONPATH}" \
+                "${PY}" "${APPDIR}/r1screen.py" \
+                --config "${CONF}" \
+                --token-file "${TOKEN}" \
+                --gateway-socket "${SOCK}" \
+                >> "${LOGFILE}" 2>&1 &
+        fi
+    else
+        nohup "${PY}" "${APPDIR}/r1screen.py" \
+            --config "${CONF}" \
+            --token-file "${TOKEN}" \
+            --gateway-socket "${SOCK}" \
+            >> "${LOGFILE}" 2>&1 &
+        echo "$!" > "${PIDFILE}"
+    fi
+
+    i=0
+    while [ ${i} -lt 10 ]; do
+        if is_running; then
+            break
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
     if is_running; then
-        say "已启动 pid=${pid}"
+        say "已启动 pid=$(cat "${PIDFILE}" 2>/dev/null)，运行用户 ${APPUSER}"
         exit 0
     fi
     say "启动失败，请查看 ${LOGFILE}"
@@ -116,7 +251,7 @@ stop_proc() {
 
 stop() {
     stop_proc "${PIDFILE}"
-    rm -f "${APPDIR}/app.sock" 2>/dev/null || true
+    rm -f "${SOCK}" 2>/dev/null || true
     say "已停止"
     exit 0
 }

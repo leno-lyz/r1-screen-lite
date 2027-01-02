@@ -1,37 +1,10 @@
 #!/bin/sh
-# 升级后（系统以 root 执行）：修正目录属主 + 重新落地设备权限规则
-# 应用本身以包用户运行，不需要 root 权限
+# 升级后回调 —— 系统按 config/privilege 的 run-as=root 执行
+# 与安装回调一致：修正目录属主、刷新 udev 规则与节点权限，失败明确报错返回非 0
 set -u
-APPDIR="${TRIM_PKGDEST:-${TRIM_APPDEST:-}}"
-VARDIR="${TRIM_PKGVAR:-}"
-ETCDIR="${TRIM_PKGETC:-}"
-APPUSER="${TRIM_USERNAME:-r1screen}"
-RUNGROUP="${TRIM_GROUPNAME:-${APPUSER}}"
-RULE="/etc/udev/rules.d/99-r1screen-backlight.rules"
-
-mkdir -p "${VARDIR}" "${ETCDIR}" "${VARDIR}/run" 2>/dev/null || true
-chown -R "${APPUSER}:${RUNGROUP}" "${VARDIR}" "${ETCDIR}" 2>/dev/null || true
-chmod 750 "${ETCDIR}" 2>/dev/null || true
-if [ -n "${APPDIR}" ]; then
-    chown "${APPUSER}:${RUNGROUP}" "${APPDIR}" 2>/dev/null || true
-    chmod 750 "${APPDIR}" 2>/dev/null || true
+SELF_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+if [ ! -f "${SELF_DIR}/install_callback" ]; then
+    echo "r1screen-lite: 升级失败：找不到 ${SELF_DIR}/install_callback" >&2
+    exit 1
 fi
-
-cat > "${RULE}" <<'EOF'
-# R1 Screen Lite：前屏背光与 blank 节点允许 video 组读写（应用以包用户运行）
-ACTION=="add|change", SUBSYSTEM=="backlight", RUN+="/bin/sh -c 'chgrp video /sys/class/backlight/%k/brightness; chmod 0664 /sys/class/backlight/%k/brightness'"
-ACTION=="add|change", SUBSYSTEM=="graphics", KERNEL=="fb0", RUN+="/bin/sh -c 'chgrp video /sys/class/graphics/fb0/blank; chmod 0664 /sys/class/graphics/fb0/blank'"
-EOF
-chmod 644 "${RULE}" 2>/dev/null || true
-for f in /sys/class/backlight/*/brightness /sys/class/graphics/fb0/blank; do
-    [ -e "$f" ] || continue
-    chgrp video "$f" 2>/dev/null || true
-    chmod 0664 "$f" 2>/dev/null || true
-done
-UDEVADM="$(command -v udevadm 2>/dev/null || true)"
-if [ -n "${UDEVADM}" ]; then
-    "${UDEVADM}" control --reload-rules >/dev/null 2>&1 || true
-    "${UDEVADM}" trigger --subsystem-match=backlight >/dev/null 2>&1 || true
-    "${UDEVADM}" trigger --subsystem-match=graphics >/dev/null 2>&1 || true
-fi
-exit 0
+exec /bin/sh "${SELF_DIR}/install_callback"
